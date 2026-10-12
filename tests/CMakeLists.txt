@@ -398,6 +398,8 @@ endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-barrier-stress.cpp  LABEL "main behavior"  LINK ggml)
+    llama_test(test-barrier-stress NAME test-barrier-stress-numa  LABEL "main behavior"  ARGS --numa numactl)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-quantize-q8-k.cpp  LABEL "main behavior backend"  LINK ggml)
