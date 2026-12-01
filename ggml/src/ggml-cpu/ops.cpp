@@ -8963,6 +8963,78 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// K/V row conversion to F32 for the flash attention kernels.
+//
+// The generic to_float of the type traits lives in ggml-base, which is built without the instruction
+// set flags of the CPU backend, so quantized KV caches were converted by baseline code. q8_0 and q4_0
+// (the usual -ctk/-ctv choices) get AVX row kernels here; they do the same int -> float -> *d steps as
+// the scalar loops, so the values are identical.
+#if defined(__AVX__)
+// 8 x int8 (low 64 bits of v) -> 8 x f32
+static inline __m256 ggml_fa_cvt_i8x8_f32(const __m128i v) {
+    const __m128i lo = _mm_cvtepi8_epi32(v);
+    const __m128i hi = _mm_cvtepi8_epi32(_mm_srli_si128(v, 4));
+    return _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1));
+}
+
+// block_q8_0: ggml_half d, int8_t qs[32]
+static void ggml_fa_to_float_q8_0(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    static constexpr int64_t qk = 32;
+    static constexpr size_t  bs = sizeof(ggml_fp16_t) + qk;
+
+    const uint8_t * GGML_RESTRICT x = (const uint8_t *) vx;
+
+    for (int64_t i = 0; i < k/qk; ++i, x += bs) {
+        ggml_fp16_t dh;
+        memcpy(&dh, x, sizeof(dh));
+        const __m256 vd = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(dh));
+
+        const int8_t * qs = (const int8_t *) x + sizeof(ggml_fp16_t);
+        for (int j = 0; j < qk; j += 8) {
+            const __m128i q = _mm_loadl_epi64((const __m128i *) (qs + j));
+            _mm256_storeu_ps(y + i*qk + j, _mm256_mul_ps(ggml_fa_cvt_i8x8_f32(q), vd));
+        }
+    }
+}
+
+// block_q4_0: ggml_half d, uint8_t qs[16] (low nibbles are elements 0..15, high nibbles 16..31)
+static void ggml_fa_to_float_q4_0(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    static constexpr int64_t qk = 32;
+    static constexpr size_t  bs = sizeof(ggml_fp16_t) + qk/2;
+
+    const uint8_t * GGML_RESTRICT x = (const uint8_t *) vx;
+
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m128i m8 = _mm_set1_epi8(8);
+
+    for (int64_t i = 0; i < k/qk; ++i, x += bs) {
+        ggml_fp16_t dh;
+        memcpy(&dh, x, sizeof(dh));
+        const __m256 vd = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(dh));
+
+        const __m128i q  = _mm_loadu_si128((const __m128i *) (x + sizeof(ggml_fp16_t)));
+        const __m128i x0 = _mm_sub_epi8(_mm_and_si128(q, m4), m8);
+        const __m128i x1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), m4), m8);
+
+        _mm256_storeu_ps(y + i*qk +  0, _mm256_mul_ps(ggml_fa_cvt_i8x8_f32(x0), vd));
+        _mm256_storeu_ps(y + i*qk +  8, _mm256_mul_ps(ggml_fa_cvt_i8x8_f32(_mm_srli_si128(x0, 8)), vd));
+        _mm256_storeu_ps(y + i*qk + 16, _mm256_mul_ps(ggml_fa_cvt_i8x8_f32(x1), vd));
+        _mm256_storeu_ps(y + i*qk + 24, _mm256_mul_ps(ggml_fa_cvt_i8x8_f32(_mm_srli_si128(x1, 8)), vd));
+    }
+}
+#endif
+
+static ggml_to_float_t ggml_fa_to_float(enum ggml_type type) {
+#if defined(__AVX__)
+    switch (type) {
+        case GGML_TYPE_Q8_0: return ggml_fa_to_float_q8_0;
+        case GGML_TYPE_Q4_0: return ggml_fa_to_float_q4_0;
+        default: break;
+    }
+#endif
+    return ggml_get_type_traits(type)->to_float;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9045,7 +9117,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     ggml_type         const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
     ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
-    ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
+    ggml_to_float_t   const v_to_float     = ggml_fa_to_float(v->type);
 
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
@@ -9318,8 +9390,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
 
-    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
-    ggml_to_float_t const v_to_float = ggml_get_type_traits(v->type)->to_float;
+    ggml_to_float_t const k_to_float = ggml_fa_to_float(k->type);
+    ggml_to_float_t const v_to_float = ggml_fa_to_float(v->type);
 
     GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float) && "fattn: unsupported V-type");
@@ -9799,8 +9871,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_decode_group(
     const int64_t ik2 = iq2_0 / (neq2/nek2);
     const int64_t iv2 = iq2_0 / (neq2/nev2);
 
-    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
-    ggml_to_float_t const v_to_float = ggml_get_type_traits(v->type)->to_float;
+    ggml_to_float_t const k_to_float = ggml_fa_to_float(k->type);
+    ggml_to_float_t const v_to_float = ggml_fa_to_float(v->type);
 
     // 32-byte aligned scratch: Q rows, K block, V block, VKQ accumulators, scores, weights
     float * qf  = (float *) (((uintptr_t) scratch + 31) & ~(uintptr_t) 31);
