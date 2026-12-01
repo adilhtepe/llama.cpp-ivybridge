@@ -2,17 +2,19 @@
 
 > ## Ivy Bridge fork notes
 >
-> This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) at tag `b11574`, adapted for **AVX-only x86 CPUs** (AVX, F16C, SSE4.2; no AVX2, FMA or BMI), for example Xeon E5 v2 (Ivy Bridge-EP). The work is on the `ivybridge` branch. It is not an upstream contribution.
+> This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), rebased onto upstream `master` of 2026-12-01 (commit `945245276`), adapted for **AVX-only x86 CPUs** (AVX, F16C, SSE4.2; no AVX2, FMA or BMI), for example Xeon E5 v2 (Ivy Bridge-EP). The work is on the `ivybridge` branch. It is not an upstream contribution.
 >
 > ### What changed
 > - **Matmul:** tiled `mul_mat` / `mul_mat_id` (including MoE experts) for `q4_0`, `q5_0`, `q8_0`, `iq4_nl` and `mxfp4`, using a 128-bit SSSE3 microtile. Enabled only when AVX2 is not available.
 > - **Quantization and vector ops:** AVX `quantize_row_q8_K` (bit-exact with the reference), vectorized `rms_norm` sum of squares, 256-bit `vec_add_f32`, 256-bit `expf` / `silu` without FMA.
 > - **`vec_dot`:** F16C block-scale conversion for `q4_0` / `q8_0`, tuned `q4_K` / `q6_K` kernels.
-> - **Flash attention:** blocked KV loop, `q8_0` / `q4_0` K and V in the fast paths, AVX row dequantization, a decode kernel that processes the query heads sharing one KV head together (grouped-query attention), and tile-aligned work splitting in the prompt path.
+> - **Flash attention:** blocked KV loop, `q8_0` / `q4_0` K and V in the fast paths with AVX row dequantization in the CPU backend, a decode kernel that processes the query heads sharing one KV head together (grouped-query attention, AVX builds only), and tile-aligned work splitting in the prompt path.
 > - **Threading:** atomic barrier under OpenMP with yield when oversubscribed, 128-byte padding of hot counters.
 > - **Tests:** `test-tiled-mulmat` extended, new `test-quantize-q8-k`, `test-cpu-ops`, `test-vec-dot-q`, `test-flash-attn` (checked against a scalar double-precision reference), `test-barrier-stress`.
 >
 > ### Results
+> These numbers were measured before the rebase, against upstream tag `b11574`, which the fork was based on at the time. They have not been repeated on a quiet machine since.
+>
 > Machine: 2x Xeon E5-2697 v2, DDR3-1600, 8x16 GB. Model: a community Q4_K_M GGUF of Qwen3-Coder-30B-A3B-Instruct (abliterated). Both binaries were built with the same flags (`-march=ivybridge`, AVX2/FMA/BMI2 off).
 >
 > **Speed** (`llama-bench -t 12 -p 128 -n 32 -d 0,4096 -r 3`, pinned to one NUMA node with local memory, page cache dropped before every run, upstream and fork run alternately three times each, median [min..max], tokens/s):
@@ -35,11 +37,22 @@
 >
 > The differences are far below the standard error. The one-token path is the one that exercises the grouped-query decode kernel. Results are not bit-identical to upstream (summation order and `expf` evaluation differ in a few kernels).
 >
+> **After the rebase** (2026-12-01, upstream `945245276`; same machine and `llama-bench` settings with `-r 2`, model Qwen3-30B-A3B abliterated Q4_K_S, one run per binary back to back, tokens/s ± the spread `llama-bench` reports):
+>
+> | Test | upstream `master` | this fork | change |
+> |---|---|---|---|
+> | prompt, empty context | 30.13 ± 0.59 | 31.83 ± 0.57 | +6 % |
+> | generation, empty context | 15.26 ± 0.03 | 16.37 ± 0.15 | +7 % |
+> | prompt, 4096 tokens deep | 11.69 ± 0.20 | 17.78 ± 0.11 | +52 % |
+> | generation, 4096 tokens deep | 5.00 ± 0.13 | 10.23 ± 0.41 | +105 % |
+>
+> The machine was not quiet for this table: another process kept twelve threads busy on the same NUMA node, so every core shared its hyperthread sibling and the absolute rates are well below the first table. Only the ratios are comparable. The fork before the rebase measured 29.92 / 16.24 / 16.97 / 9.76 in the same session.
+>
 > ### Known limitations
 > - Measured end to end on one machine and one model. The other changes (tiled matmul for the 32-element formats, `vec_dot` tuning, threading) are covered by correctness tests and micro-measurements, not by an end-to-end comparison.
-> - The grouped decode kernel is not gated by architecture. Without AVX it falls back to scalar code and may be slower than upstream. It was not benchmarked on AVX2 or AVX-512 hardware.
-> - If a V row contains `inf` or `NaN` and its softmax weight underflows to zero, the grouped decode kernel can propagate `NaN` to the whole head, where upstream would not. Weights of real models are finite.
-> - `test-backend-ops` skips the CPU backend when it is the only backend, so the new CPU code is verified by the dedicated tests above.
+> - The grouped decode kernel is only used on AVX builds and only when a KV head serves more than one query head; other targets and models keep the per-row kernel. It was not benchmarked on AVX2 or AVX-512 hardware.
+> - A V row holding `inf` or `NaN` makes the grouped decode kernel redo that chunk with the per-row kernel, so results match upstream but that token is slower. Weights of real models are finite.
+> - `test-backend-ops` skips the CPU backend unless it is selected with `-b CPU`; `test-backend-ops test -b CPU -o FLASH_ATTN_EXT` compares the kernels above with the reference implementation.
 >
 > ### Build
 > ```sh
