@@ -9035,6 +9035,39 @@ static ggml_to_float_t ggml_fa_to_float(enum ggml_type type) {
     return ggml_get_type_traits(type)->to_float;
 }
 
+// max of the n scores of a KV block, NaN scores left out (-INFINITY when no score is left);
+// *has_nan tells whether a NaN was seen, such a block must still reach the softmax
+static inline float ggml_fa_scores_max(const float * s, int n, bool * has_nan) {
+    float smax = -INFINITY;
+    bool  nan  = false;
+    int   i    = 0;
+#if defined(__AVX__)
+    if (n >= 8) {
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        __m256 vnan = _mm256_setzero_ps();
+        for (; i + 8 <= n; i += 8) {
+            const __m256 v = _mm256_loadu_ps(s + i);
+            vmax = _mm256_max_ps(v, vmax); // gives vmax where v is NaN
+            vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        }
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 0x55));
+        smax = _mm_cvtss_f32(m);
+        nan  = _mm256_movemask_ps(vnan) != 0;
+    }
+#endif
+    for (; i < n; ++i) {
+        if (std::isnan(s[i])) {
+            nan = true;
+        } else if (s[i] > smax) {
+            smax = s[i];
+        }
+    }
+    *has_nan = nan;
+    return smax;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9175,8 +9208,6 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float s[KV_BLK]; // KQ values
             float p[KV_BLK]; // post-softmax KQ values, expf(s - M)
 
-            float smax = -INFINITY;
-
             for (int j = 0; j < nblk; ++j) {
                 const int64_t ic = ic0 + j;
 
@@ -9207,20 +9238,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 }
 
                 s[j] += mv; // apply mask
-
-                smax = fmaxf(smax, s[j]);
             }
 
-            // the whole block is masked; fmaxf drops NaN, so a block whose scores are all NaN
-            // also ends up here and must fall through so the NaN reaches the output
-            if (smax == -INFINITY) {
-                bool has_nan = false;
-                for (int j = 0; j < nblk; ++j) {
-                    has_nan |= std::isnan(s[j]);
-                }
-                if (!has_nan) {
-                    continue;
-                }
+            // the whole block is masked; the max leaves NaN out, so a block whose scores are all
+            // NaN also has no max and must fall through so the NaN reaches the output
+            bool has_nan = false;
+            const float smax = ggml_fa_scores_max(s, nblk, &has_nan);
+            if (smax == -INFINITY && !has_nan) {
+                continue;
             }
 
             if (smax > M) {
@@ -9958,24 +9983,15 @@ static bool ggml_compute_forward_flash_attn_ext_f16_decode_group(
             float * sg = s + g*KV_BLK;
             float * pg = p + g*KV_BLK;
 
-            float smax = -INFINITY;
-            for (int j = 0; j < nblk; ++j) {
-                smax = fmaxf(smax, sg[j]);
-            }
-
-            // the whole block is masked; fmaxf drops NaN, so a block whose scores are all NaN
-            // also ends up here and must fall through so the NaN reaches the output
-            if (smax == -INFINITY) {
-                bool has_nan = false;
+            // the whole block is masked; the max leaves NaN out, so a block whose scores are all
+            // NaN also has no max and must fall through so the NaN reaches the output
+            bool has_nan = false;
+            const float smax = ggml_fa_scores_max(sg, nblk, &has_nan);
+            if (smax == -INFINITY && !has_nan) {
                 for (int j = 0; j < nblk; ++j) {
-                    has_nan |= std::isnan(sg[j]);
+                    pg[j] = 0.0f;
                 }
-                if (!has_nan) {
-                    for (int j = 0; j < nblk; ++j) {
-                        pg[j] = 0.0f;
-                    }
-                    continue;
-                }
+                continue;
             }
 
             if (smax > M[g]) {
