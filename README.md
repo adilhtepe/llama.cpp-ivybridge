@@ -2,7 +2,7 @@
 
 > ## Ivy Bridge fork notes
 >
-> This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), rebased onto upstream `master` of 2026-12-01 (commit `945245276`), adapted for **AVX-only x86 CPUs** (AVX, F16C, SSE4.2; no AVX2, FMA or BMI), for example Xeon E5 v2 (Ivy Bridge-EP). The work is on the `ivybridge` branch. It is not an upstream contribution.
+> This is a fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), rebased onto upstream `master` of 2026-12-01 (commit `e5cd6e34b`), adapted for **AVX-only x86 CPUs** (AVX, F16C, SSE4.2; no AVX2, FMA or BMI), for example Xeon E5 v2 (Ivy Bridge-EP). The work is on the `ivybridge` branch. It is not an upstream contribution.
 >
 > ### What changed
 > - **Matmul:** tiled `mul_mat` / `mul_mat_id` (including MoE experts) for `q4_0`, `q5_0`, `q8_0`, `iq4_nl` and `mxfp4`, using a 128-bit SSSE3 microtile. Enabled only when AVX2 is not available.
@@ -37,16 +37,16 @@
 >
 > The differences are far below the standard error. The one-token path is the one that exercises the grouped-query decode kernel. Results are not bit-identical to upstream (summation order and `expf` evaluation differ in a few kernels).
 >
-> **After the rebase** (2026-12-01, upstream `945245276`; same machine and `llama-bench` settings with `-r 2`, model Qwen3-30B-A3B abliterated Q4_K_S, one run per binary back to back, tokens/s ± the spread `llama-bench` reports):
+> **After the rebase** (2026-12-01, upstream `e5cd6e34b`; same machine and `llama-bench` settings, model Qwen3-30B-A3B abliterated Q4_K_S, upstream and fork run alternately three times each on a quiet NUMA node, median [min..max], tokens/s; the page cache was not dropped between runs):
 >
 > | Test | upstream `master` | this fork | change |
 > |---|---|---|---|
-> | prompt, empty context | 30.13 ± 0.59 | 31.83 ± 0.57 | +6 % |
-> | generation, empty context | 15.26 ± 0.03 | 16.37 ± 0.15 | +7 % |
-> | prompt, 4096 tokens deep | 11.69 ± 0.20 | 17.78 ± 0.11 | +52 % |
-> | generation, 4096 tokens deep | 5.00 ± 0.13 | 10.23 ± 0.41 | +105 % |
+> | prompt, empty context | 47.51 [47.16..47.65] | 50.93 [50.50..50.93] | +7.2 % |
+> | generation, empty context | 17.97 [17.84..18.06] | 16.46 [16.31..16.50] | -8.4 % |
+> | prompt, 4096 tokens deep | 19.88 [19.87..19.90] | 29.54 [29.44..29.61] | +48.6 % |
+> | generation, 4096 tokens deep | 7.55 [7.51..7.67] | 12.94 [12.78..12.97] | +71.4 % |
 >
-> The machine was not quiet for this table: another process kept twelve threads busy on the same NUMA node, so every core shared its hyperthread sibling and the absolute rates are well below the first table. Only the ratios are comparable. The fork before the rebase measured 29.92 / 16.24 / 16.97 / 9.76 in the same session.
+> The slower generation at an empty context belongs to the 32-token run length of this benchmark, not to the token rate. With `-p 0 -n 8,32,128 -r 3`, two alternating invocations per binary (six runs each, ranges within 1 %): 8 tokens 17.64 (upstream) vs 18.25 (fork) t/s, 32 tokens 17.09 vs 16.38, 128 tokens 18.02 vs 19.00. Both binaries are slowest per token in the 32-token run and the fork more so; the reason is not established.
 >
 > ### Known limitations
 > - Measured end to end on one machine and one model. The other changes (tiled matmul for the 32-element formats, `vec_dot` tuning, threading) are covered by correctness tests and micro-measurements, not by an end-to-end comparison.
