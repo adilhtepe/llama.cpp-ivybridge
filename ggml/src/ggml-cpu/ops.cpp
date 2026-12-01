@@ -10049,8 +10049,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t partial_stride = nth * partial_size;
         float *       chunk_partials = partials_base + ith * partial_size;
 
-        // the grouped kernel takes the q heads of one kv head together; it has no ALiBi or softcap
-        // and needs one mask row for all heads
+        // the grouped kernel takes the q heads of one kv head together; it has no ALiBi, softcap
+        // or indexed bias and needs one mask row for all heads
         float max_bias      = 0.0f;
         float logit_softcap = 0.0f;
         memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
@@ -10058,7 +10058,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
         const ggml_tensor * mask = dst->src[3];
         const bool use_grouped = nek2 == nev2 && max_bias == 0.0f && logit_softcap == 0.0f &&
-                                 (!mask || mask->ne[2] == 1);
+                                 (!mask || mask->ne[2] == 1) && !ggml_flash_attn_ext_has_bias(dst);
 
         if (ic_start < nek1) {
             if (use_grouped) {
