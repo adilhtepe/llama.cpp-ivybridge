@@ -523,6 +523,28 @@ struct ggml_threadpool {
     enum ggml_status ec;
 };
 
+// The pool has members aligned to GGML_CACHE_LINE, which is more than the 64 bytes of
+// ggml_aligned_malloc, so it gets its own allocation with the alignment of the type.
+static struct ggml_threadpool * ggml_threadpool_alloc(void) {
+#if defined(_MSC_VER) || defined(__MINGW32__)
+    return (struct ggml_threadpool *) _aligned_malloc(sizeof(struct ggml_threadpool), GGML_CACHE_LINE);
+#else
+    void * ptr = NULL;
+    if (posix_memalign(&ptr, GGML_CACHE_LINE, sizeof(struct ggml_threadpool)) != 0) {
+        return NULL;
+    }
+    return (struct ggml_threadpool *) ptr;
+#endif
+}
+
+static void ggml_threadpool_dealloc(struct ggml_threadpool * threadpool) {
+#if defined(_MSC_VER) || defined(__MINGW32__)
+    _aligned_free(threadpool);
+#else
+    free(threadpool);
+#endif
+}
+
 // Per-thread state
 struct ggml_compute_state {
 #ifndef GGML_USE_OPENMP
@@ -602,6 +624,10 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     // syscall on every pass, which dominates graphs made of many small nodes.
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
+    // read before entering: once this thread is counted the barrier can complete without it, and the
+    // next graph may then set a new budget
+    const uint32_t n_spin = tp->barrier_spin;
+
     // enter barrier (full seq-cst fence)
     int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
 
@@ -615,7 +641,6 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
 
     // wait for other threads, give up the cpu once the spin budget is spent (preempted threads)
-    const uint32_t n_spin = tp->barrier_spin;
     for (uint32_t i = 0; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; i++) {
         if (i < n_spin) {
             ggml_thread_cpu_relax();
@@ -2889,9 +2914,9 @@ static bool ggml_thread_apply_priority(int32_t prio) {
 // cpus the process may run on, used to tell when a pool is oversubscribed
 static int ggml_thread_n_cpus_available(void) {
 #if defined(_WIN32)
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    return (int) si.dwNumberOfProcessors;
+    // all processor groups: GetSystemInfo only counts the group of the calling thread (at most 64)
+    const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return n > 0 ? (int) n : INT_MAX;
 #else
 #if defined(__gnu_linux__)
     cpu_set_t set;
@@ -2980,7 +3005,7 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
 
     const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
     ggml_aligned_free(threadpool->workers, workers_size);
-    ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
+    ggml_threadpool_dealloc(threadpool);
 }
 
 #ifndef GGML_USE_OPENMP
@@ -3533,8 +3558,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
                struct ggml_cgraph * cgraph,
                 struct ggml_cplan * cplan) {
 
-    struct ggml_threadpool * threadpool =
-        ggml_aligned_malloc(sizeof(struct ggml_threadpool));
+    struct ggml_threadpool * threadpool = ggml_threadpool_alloc();
+    GGML_ASSERT(threadpool != NULL);
     {
         threadpool->cgraph           = cgraph;
         threadpool->cplan            = cplan;
