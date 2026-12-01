@@ -9759,8 +9759,14 @@ static void ggml_flash_attn_ext_reduce_partials(
 // zero-padded to a multiple of 8 so there are no tails to handle.
 //
 // Preconditions (checked by the caller): neq1 == 1, neq3 == 1, F32 Q, K and V convertible to F32 with
-// the same head count, the mask (if any) is shared by all heads, no ALiBi, no logit softcap, and
-// partials != nullptr.
+// the same head count, the mask (if any) is shared by all heads, no ALiBi, no logit softcap, no bias,
+// and partials != nullptr.
+//
+// Every unmasked V row of a block is multiplied by the weights of all heads of the group, also where a
+// weight underflowed to zero, so a V row holding inf or NaN would reach heads that do not attend it
+// (0 * inf = NaN) while the per-row kernel skips such rows. The kernel therefore returns false when an
+// accumulator of the group is not finite and the caller redoes the group with the per-row kernel. That
+// costs one pass over the accumulators per chunk and nothing in the hot loops.
 
 // scores of one K row against NG query rows: s[g*s_stride] = dot(kf, qf[g]) * scale + mv
 template <int NG>
@@ -9832,7 +9838,7 @@ static void ggml_fa_decode_values(
 #endif
 }
 
-static void ggml_compute_forward_flash_attn_ext_f16_decode_group(
+static bool ggml_compute_forward_flash_attn_ext_f16_decode_group(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         int64_t iq2_0, int ng,
@@ -10022,6 +10028,18 @@ static void ggml_compute_forward_flash_attn_ext_f16_decode_group(
         }
     }
 
+    // x*0 is NaN for inf and NaN and 0 otherwise
+    float nonfinite = 0.0f;
+    for (int g = 0; g < ng; ++g) {
+        const float * vkqg = vkq + g*DVp;
+        for (int64_t d = 0; d < DV; ++d) {
+            nonfinite += vkqg[d]*0.0f;
+        }
+    }
+    if (nonfinite != 0.0f) {
+        return false;
+    }
+
     for (int g = 0; g < ng; ++g) {
         float * vkqg = vkq + g*DVp;
 
@@ -10049,6 +10067,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_decode_group(
         partial[1] = S[g];
         memcpy(partial + 2, vkqg, DV*sizeof(float));
     }
+
+    return true;
 }
 
 static void ggml_compute_forward_flash_attn_ext_f16(
@@ -10122,15 +10142,21 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         float *       chunk_partials = partials_base + ith * partial_size;
 
         // the grouped kernel takes the q heads of one kv head together; it has no ALiBi, softcap
-        // or indexed bias and needs one mask row for all heads
+        // or indexed bias and needs one mask row for all heads. It is only vectorized for AVX, and
+        // with one q head per kv head there is nothing to share, so both keep the per-row kernel.
         float max_bias      = 0.0f;
         float logit_softcap = 0.0f;
         memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
         memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
         const ggml_tensor * mask = dst->src[3];
-        const bool use_grouped = nek2 == nev2 && max_bias == 0.0f && logit_softcap == 0.0f &&
+#if defined(__AVX__)
+        const bool use_grouped = nek2 == nev2 && neq2 > nek2 && max_bias == 0.0f && logit_softcap == 0.0f &&
                                  (!mask || mask->ne[2] == 1) && !ggml_flash_attn_ext_has_bias(dst);
+#else
+        const bool use_grouped = false;
+        GGML_UNUSED(mask);
+#endif
 
         if (ic_start < nek1) {
             if (use_grouped) {
@@ -10139,9 +10165,18 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
                 for (int64_t q_head = 0; q_head < neq2; ) {
                     const int ng = (int) std::min<int64_t>(GGML_FA_DECODE_GQA, rk2 - q_head % rk2);
-                    ggml_compute_forward_flash_attn_ext_f16_decode_group(
+                    const bool finite = ggml_compute_forward_flash_attn_ext_f16_decode_group(
                         params, dst, q_head, ng, ic_start, ic_end,
                         scratch, chunk_partials, partial_stride);
+                    if (!finite) {
+                        // a non-finite V row or score in this chunk: the per-row kernel skips the rows
+                        // a head gives no weight to
+                        for (int64_t h = q_head; h < q_head + ng; h++) {
+                            ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                                params, dst, h, h + 1, ic_start, ic_end,
+                                chunk_partials, partial_stride);
+                        }
+                    }
                     q_head += ng;
                 }
             } else {
