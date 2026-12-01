@@ -521,8 +521,10 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 
     block_q8_K * GGML_RESTRICT y = vy;
 
-#if defined(__AVX2__) || defined(__AVX__)
-    // bit-exact with quantize_row_q8_K_ref: same max selection, same nearest_int() rounding, same int8 truncation
+#if defined(__AVX__) && !defined(__FMA__)
+    // bit-exact with quantize_row_q8_K_ref: same max selection, same nearest_int() rounding, same int8 truncation.
+    // Not built with FMA: the compiler may contract the multiply and the rounding add below into one
+    // fused operation, which rounds differently from the reference in the last code.
     const __m256 signBit = _mm256_set1_ps(-0.0f);
 
     for (int64_t i = 0; i < nb; i++) {
