@@ -1354,6 +1354,18 @@ static int ggml_pf_rows(void) {
     return v;
 }
 
+// experimental timing switch (GGML_FAKE_DOT=1): replace the dot product of a matmul row by a plain read of the row
+static int ggml_fake_dot(void) {
+    static int v = -1;
+    if (v < 0) { const char * e = getenv("GGML_FAKE_DOT"); v = e ? atoi(e) : 0; }
+    return v;
+}
+static inline float ggml_read_row(const char * p, size_t n) {
+    __m256 a = _mm256_setzero_ps();
+    for (size_t o = 0; o + 32 <= n; o += 32) a = _mm256_add_ps(a, _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(p + o))));
+    float t[8]; _mm256_storeu_ps(t, a); return t[0];
+}
+
 static inline void ggml_prefetch_row(const char * p, size_t n) {
     for (size_t o = 0; o < n; o += 64) {
         __builtin_prefetch(p + o, 0, 3);
@@ -1450,6 +1462,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                     }
                     const bool first_row = g_op_prof == 1 && ir0 == ir0_start && ir1 == ir1_start && params->ith < 64;
                     const double tf0 = first_row ? ggml_op_prof_now() : 0;
+                    if (ggml_fake_dot() && num_rows_per_vec_dot == 1) { tmp[ir0 - iir0] = ggml_read_row(src0_row + ir0*nb01, nb01); continue; }
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                     if (first_row) { g_mm_phase[params->ith][3] += ggml_op_prof_now() - tf0; }
                 }
@@ -1848,6 +1861,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
                     if (pf && ir0 + pf < ir0_end) {
                         ggml_prefetch_row(src0_cur + (ir0 + pf)*nb01, nb01);
                     }
+                    if (ggml_fake_dot()) { tmp[ir0 - iir0] = ggml_read_row(src0_cur + ir0*nb01, nb01); continue; }
                     vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                 }
 
